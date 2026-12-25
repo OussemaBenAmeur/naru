@@ -932,7 +932,7 @@ Implemented and tested: **M0–M6**. Not started: **M7**.
   delegates to the helpers. A directory is a `dir` resource, a file a `file`; the
   `deny` overloads let a caller fix the type before the path exists.
 - Web: `WebToolHelper` (#7, #8) asks for `url` `fetch` before any socket is
-  opened, for both `web_fetch` and the fixed search backend.
+  opened, for `web_fetch` (every redirect included) and for the search service in use.
 - Shell: `RunShellTool`/`NaruShDirective` (#9) ask for `shell` `execute`.
 - MCP: `McpBackedTool` (#10) asks for `mcp-tool` `call` before touching the
   client.

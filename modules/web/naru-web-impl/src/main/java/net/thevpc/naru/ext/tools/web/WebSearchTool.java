@@ -17,7 +17,7 @@ public class WebSearchTool extends DefaultNaruTool {
 
     @Override
     public NText getDescription(NaruTask task) {
-        return NText.ofPlain("search the web for the provided query");
+        return NText.ofPlain("Searches the web and returns page titles, addresses and short extracts. Read a page with web_fetch before relying on it.");
     }
 
     @Override
@@ -25,7 +25,7 @@ public class WebSearchTool extends DefaultNaruTool {
         return new NaruToolDefinitionFunction(
                 name(),
                 getDescription(task),
-                NaruToolParameter.string("query", "query to look for", true).build()
+                NaruToolParameter.string("query", "A few keywords, not a full sentence", true).build()
         );
     }
 

@@ -4,16 +4,21 @@ import net.thevpc.naru.api.access.NaruAccessDecision;
 import net.thevpc.naru.api.access.NaruAccessGuard;
 import net.thevpc.naru.api.access.NaruAction;
 import net.thevpc.naru.api.access.NaruResource;
+import net.thevpc.naru.api.agent.NaruTaskConfig;
 import net.thevpc.naru.api.task.NaruTask;
 import net.thevpc.nuts.net.NHttpClient;
 import net.thevpc.nuts.net.NHttpResponse;
 import net.thevpc.nuts.time.NDuration;
 import net.thevpc.nuts.util.NBlankable;
 
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
+import org.jsoup.nodes.TextNode;
+import org.jsoup.parser.Parser;
+
+import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.*;
 import java.util.regex.Matcher;
@@ -25,9 +30,21 @@ public class WebToolHelper {
     /** The DuckDuckGo endpoint {@link #searchWeb} talks to, named so the guard can name it. */
     public static final String SEARCH_URL = "https://api.duckduckgo.com/";
 
+    /** When true, {@code web_fetch} refuses this machine and private networks. For hosts that serve other people. */
+    public static final String PUBLIC_ONLY_KEY = "webfetch.publicOnly";
+
     public static String searchWeb(NaruTask task, String query) {
         if (NBlankable.isBlank(query)) {
             return "Error: query is required";
+        }
+        WebSearchBackend backend;
+        try {
+            backend = WebSearchBackend.configured(task);
+        } catch (IllegalArgumentException e) {
+            return "Error searching the web: " + e.getMessage();
+        }
+        if (backend != null) {
+            return search(backend, task, query);
         }
         // checked against the endpoint actually called: when the search moved to the API endpoint
         // the check was left behind, and a policy denying the fetch no longer stopped a search
@@ -42,7 +59,7 @@ public class WebToolHelper {
 
         // an unreachable endpoint is an answer the model can act on, as for a fetch: thrown, it
         // aborted the whole tool call
-        String jsonContent;
+        String jsonContent = "";
         try {
             NHttpResponse response = http.GET(SEARCH_URL)
                     .parameter("q", query)
@@ -52,11 +69,30 @@ public class WebToolHelper {
                     .run();
             jsonContent = response.contentAsString();
         } catch (Exception e) {
-            return "Error searching the web: " + e.getMessage();
+            // Wikipedia may still answer
         }
 
-        // Parse and extract meaningful text from JSON
-        return extractTextFromDDGResponse(jsonContent);
+        // DuckDuckGo only knows well-known names. Wikipedia adds pages that can be fetched.
+        String summary = extractTextFromDDGResponse(jsonContent);
+        String pages = search(WebSearchBackend.WIKIPEDIA, task, query);
+        return summary.isEmpty() ? pages : summary + "\n\n" + pages;
+    }
+
+    private static String search(WebSearchBackend backend, NaruTask task, String query) {
+        String endpoint = backend.endpoint(task);
+        String denied = endpoint == null ? null : deny(task, endpoint);
+        if (denied != null) {
+            return denied;
+        }
+        try {
+            String found = backend.search(task, query);
+            return found.isEmpty() ? "No results. Try fewer or more general words." : found;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Error searching the web: interrupted";
+        } catch (Exception e) {
+            return "Error searching the web: " + e.getMessage();
+        }
     }
 
     private static String extractTextFromDDGResponse(String json) {
@@ -189,41 +225,46 @@ public class WebToolHelper {
         String fmt = (format == null || format.isBlank()) ? "markdown" : format.toLowerCase().trim();
         int tSec = (timeoutSec == null || timeoutSec <= 0) ? 30 : Math.min(timeoutSec, 120);
 
+        boolean publicOnly = NaruTaskConfig.getBoolean(task, PUBLIC_ONLY_KEY, false);
         try {
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(tSec))
-                    .followRedirects(HttpClient.Redirect.NORMAL)
-                    .build();
-
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(urlStr))
-                    .timeout(Duration.ofSeconds(tSec))
-                    .header("User-Agent", "Mozilla/5.0 (compatible; naru/1.1)")
-                    .GET()
-                    .build();
-
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-            int status = response.statusCode();
-            if (status < 200 || status >= 300) {
-                return String.format("StatusCode: non 2xx status code (%d GET %s)", status, urlStr);
+            WebHttp.Page page = WebHttp.get(URI.create(urlStr.trim()), Duration.ofSeconds(tSec), uri -> {
+                String refused = deny(task, uri.toString());
+                if (refused == null && publicOnly) {
+                    try {
+                        if (WebHttp.isPrivate(uri.getHost())) {
+                            refused = "Error: " + uri.getHost() + " is on a private network and cannot be read";
+                        }
+                    } catch (IOException e) {
+                        refused = "Error: unknown host " + uri.getHost();
+                    }
+                }
+                return refused;
+            });
+            if (page.status() < 200 || page.status() >= 300) {
+                return String.format("StatusCode: non 2xx status code (%d GET %s)", page.status(), urlStr);
             }
-
-            String body = response.body();
-            if (body == null) {
-                body = "";
+            String body = page.body();
+            if (!page.type().isEmpty() && !page.type().contains("html") && !page.type().contains("xml")) {
+                return page.type().startsWith("text/") || page.type().contains("json") ? body
+                        : "Error fetching " + urlStr + ": " + page.type() + " is not a readable page";
             }
 
             switch (fmt) {
                 case "html":
                     return body;
                 case "text":
-                    return htmlToText(body);
+                    return Parser.unescapeEntities(htmlToText(content(body, page.uri())), false).trim();
                 case "markdown":
                 default:
-                    return htmlToMarkdown(body);
+                    return Parser.unescapeEntities(htmlToMarkdown(content(body, page.uri())), false)
+                            .replaceAll("\n( ?\n){2,}", "\n\n");
             }
 
+        } catch (WebHttp.RefusedException e) {
+            return e.getMessage();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Error fetching " + urlStr + ": interrupted";
         } catch (Exception e) {
             return "Error fetching " + urlStr + ": " + e.getMessage();
         }
@@ -238,6 +279,37 @@ public class WebToolHelper {
         NaruResource resource = NaruResource.url(url);
         NaruAccessDecision decision = NaruAccessGuard.check(task, resource, NaruAction.FETCH);
         return decision.allowed() ? null : NaruAccessGuard.denyMessage(task, resource, NaruAction.FETCH, decision);
+    }
+
+    /** The page's main text, without the menus, forms and scripts that would use up the model's context. */
+    private static String content(String html, URI address) {
+        Document doc = Jsoup.parse(html, address.toString());
+        doc.select("script,style,noscript,template,svg,nav,footer,form,button,iframe,.mw-editsection,sup.reference,"
+                + "[role=navigation],.navbox,.noprint,.vector-dropdown,.vector-page-toolbar").remove();
+        Element main = doc.selectFirst("main,[role=main]");
+        if (main == null && doc.select("article").size() == 1) {
+            main = doc.selectFirst("article");
+        }
+        if (main != null && main.text().length() > 200) {
+            doc.body().empty().appendChild(main);
+        }
+        for (Element link : doc.select("a[href]")) {
+            if (link.attr("href").startsWith("#") || link.text().isBlank()) {
+                link.unwrap();
+            } else {
+                link.attr("href", link.absUrl("href"));
+            }
+        }
+        // code keeps its indentation; elsewhere the source's own spacing means nothing
+        for (Element element : doc.getAllElements()) {
+            if (element.closest("pre") == null) {
+                for (TextNode text : element.textNodes()) {
+                    text.text(text.getWholeText().replaceAll("[ \\t\\u00a0]*\\R\\s*", "\n").replaceAll("[ \\t\\u00a0]+", " "));
+                }
+            }
+        }
+        doc.outputSettings().prettyPrint(false);
+        return doc.outerHtml();
     }
 
     public static String htmlToText(String html) {
@@ -275,7 +347,7 @@ public class WebToolHelper {
         body = body.replaceAll("(?is)<a\\s+[^>]*href=[\"']([^\"']*)[\"'][^>]*>(.*?)</a>", "[$2]($1)");
 
         // Convert paragraphs
-        body = body.replaceAll("(?is)<p[^>]*>(.*?)</p>", "$1\n\n");
+        body = body.replaceAll("(?is)<p(?:\\s[^>]*)?>(.*?)</p>", "$1\n\n");
 
         // Convert list items
         body = body.replaceAll("(?is)<li>(.*?)</li>", "-   $1\n");
